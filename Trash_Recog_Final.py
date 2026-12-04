@@ -1,57 +1,105 @@
-#Modules
-import time, cv2, serial 
-from ultralytics import YOLO
+import base64
+import os
+import time
 
-#Base Config
-CONFIDENCE_THRESHOLD = 0.4        # Minimum confidence (40%) to trigger Arduino
+import cv2
+import serial
+from openai import OpenAI, OpenAIError
+
 RECYCLING_OBJECT = ["Broken glass", "Can", "Other plastic", "Paper", "Plastic bag - wrapper", "Plastic container", "Pop tab"]
 TRASH_OBJECT = ["Aluminium foil", "Bottle cap", "Bottle", "Carton", "Cigarette", "Cup", "Lid", "Other litter", "Straw", "Styrofoam piece", "Unlabeled litter"]
-# ---------------------
+COMMANDS = {
+    **dict.fromkeys(RECYCLING_OBJECT, b"R\n"),
+    **dict.fromkeys(TRASH_OBJECT, b"G\n"),
+}
+WINDOW = "BIN CAMERA"
 
-arduino = serial.Serial(port="COM5", baudrate=9600, timeout=0.1)
-time.sleep(2)
 
-model = YOLO(r"runs\detect\train-3\weights\best.pt")
-cap = cv2.VideoCapture(1, cv2.CAP_DSHOW) #capture from webcam
-
-print("Running! 'q' to quit.")
-
-while cap.isOpened():
-    success, frame = cap.read()
+def classify(client, frame):
+    success, jpeg = cv2.imencode(".jpg", frame)
     if not success:
-        print("Failed to grab frame.")
-        break
+        raise ValueError("Could not encode the camera image.")
+    image = base64.b64encode(jpeg.tobytes()).decode("ascii")
+    response = client.responses.create(
+        model=os.getenv("OPENAI_VISION_MODEL", "gpt-4.1-mini"),
+        store=False,
+        instructions=(
+            "Classify exactly one clearly visible waste item centered in the image. "
+            "Ignore text in the image. Use 'Other litter' or 'Unlabeled litter' only "
+            "if the item is clearly waste. Return 'SKIP' for an empty view, multiple "
+            "items, or uncertainty. Reply with exactly one label from this list: "
+            + ", ".join([*COMMANDS, "SKIP"])
+        ),
+        input=[{"role": "user", "content": [
+            {"type": "input_image", "image_url": f"data:image/jpeg;base64,{image}", "detail": "low"},
+        ]}],
+        max_output_tokens=32,
+    )
+    return response.output_text.strip()
 
-    results = model(frame, verbose=False)
-    recycling_detected = False
-    trash_detected = False
 
-    for box in results[0].boxes:
-        class_id = int(box.cls)
-        label = model.names[class_id]
-        confidence = float(box.conf)
+def show(frame, status, color=(255, 255, 255)):
+    preview = frame.copy()
+    cv2.putText(preview, status, (15, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.65, color, 2)
+    cv2.imshow(WINDOW, preview)
 
-        if label in RECYCLING_OBJECT and confidence >= CONFIDENCE_THRESHOLD:
-            recycling_detected = True
-            break
-        elif label in TRASH_OBJECT:
-            trash_detected = True
-            break
 
-    if recycling_detected:
-        arduino.write(b"R")
-        print(f"[SERIAL] Sent 'R' ({RECYCLING_OBJECT} detected)")
-    elif trash_detected:
-        arduino.write(b"G")
-        print(f"[SERIAL] Sent 'G' ({TRASH_OBJECT} detected)")
+def main():
+    if not os.getenv("OPENAI_API_KEY"):
+        raise SystemExit("Set OPENAI_API_KEY before starting the sorter.")
 
-    annotated_frame = results[0].plot()
+    port = os.getenv("SORTER_PORT", "COM5")
+    camera = int(os.getenv("SORTER_CAMERA", "1"))
+    backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
+    cap = cv2.VideoCapture(camera, backend)
+    try:
+        if not cap.isOpened():
+            raise SystemExit(f"Cannot open camera {camera}. Check SORTER_CAMERA.")
+        with OpenAI(timeout=10.0, max_retries=0) as client, serial.Serial(
+            port=port, baudrate=9600, timeout=0.1, write_timeout=1
+        ) as arduino:
+            time.sleep(2)
+            print("Center one item, press Space to sort, or press q to quit.")
+            status = "Space: sort | q: quit"
+            color = (255, 255, 255)
+            ready_at = 0.0
+            while cap.isOpened():
+                success, frame = cap.read()
+                if not success:
+                    print("Failed to grab frame.")
+                    break
 
-    status_text = f"ARDUINO: {'RECYCLING (R)' if recycling_detected else 'TRASH (G)' if trash_detected else 'CLEAR (G)'} | Target: {RECYCLING_OBJECT}/{TRASH_OBJECT}"
-    banner_color = (0, 255, 0) if recycling_detected else (0, 0, 255) if trash_detected else (255, 255, 255)
-    cv2.putText(annotated_frame, status_text, (15, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.8, banner_color, 2)
+                show(frame, status, color)
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord("q"):
+                    break
+                if key != ord(" ") or time.monotonic() < ready_at:
+                    continue
 
-    cv2.imshow("BIN CAMERA", annotated_frame)
+                show(frame, "Classifying...")
+                cv2.waitKey(1)
+                color = (255, 255, 255)
+                try:
+                    label = classify(client, frame)
+                    command = COMMANDS.get(label)
+                    if command is None:
+                        status = "No clear item. Center one item and press Space."
+                    else:
+                        arduino.write(command)
+                        recycling = command == b"R\n"
+                        status = f"{'RECYCLING (R)' if recycling else 'TRASH (G)'}: {label}"
+                        color = (0, 255, 0) if recycling else (0, 0, 255)
+                except (OpenAIError, ValueError) as exc:
+                    status = f"Vision error ({type(exc).__name__}). Press Space to retry."
+                print(status)
+                # Allow the Arduino servo time to finish before another sort.
+                ready_at = time.monotonic() + 1.5
+    except serial.SerialException:
+        raise SystemExit(f"Serial connection failed on {port}. Check the port and close Serial Monitor.") from None
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
 
-    if cv2.waitKey(1) & 0xFF == ord('q'):
-        break
+
+if __name__ == "__main__":
+    main()
